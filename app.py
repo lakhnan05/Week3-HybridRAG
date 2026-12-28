@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -6,6 +7,7 @@ import networkx as nx
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_community.vectorstores.faiss import FAISS
+from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
 
 import graph_pipeline
@@ -34,6 +36,45 @@ def _init_session_state() -> None:
         st.session_state.messages = []
     if "status_message" not in st.session_state:
         st.session_state.status_message = ""
+
+
+def _infer_jurisdiction(text: str) -> str:
+    """Fallback jurisdiction detector for untagged or legacy chunks."""
+    match = re.search(r"\[Jurisdiction:\s*([^\]]+)\]", text, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+
+    lower = text.lower()
+    if "kerala" in lower and "tamil nadu" not in lower:
+        return "Kerala"
+    if "karnataka" in lower and "tamil nadu" not in lower:
+        return "Karnataka"
+    if "central" in lower:
+        return "Central Schemes"
+    return "Tamil Nadu"
+
+
+def _detect_question_jurisdiction(question: str, selected_jurisdiction: str) -> str:
+    """Prefer the sidebar selection; infer a jurisdiction from the prompt if set to All."""
+    if selected_jurisdiction != "All":
+        return selected_jurisdiction
+    q_lower = question.lower()
+    for name in ("Kerala", "Karnataka", "Central Schemes", "Tamil Nadu"):
+        if name.lower() in q_lower:
+            return name
+    return "All"
+
+
+def _is_enumeration_query(question: str) -> bool:
+    """Detect prompts asking to list or enumerate all schemes/plans."""
+    q_lower = question.lower()
+    patterns = [
+        r"\blist\b",
+        r"\ball\s+(schemes|plans|programs|programmes)\b",
+        r"\bevery\s+(scheme|plan|program|programme)\b",
+        r"\bhow many\s+(schemes|plans|programs|programmes)\b",
+    ]
+    return any(re.search(pat, q_lower) for pat in patterns)
 
 
 def _load_artifacts(
@@ -81,50 +122,112 @@ def _rebuild_all_artifacts(
     return vectorstore, graph
 
 
+def _collect_all_jurisdiction_chunks(
+    vectorstore: FAISS,
+    jurisdiction: str,
+) -> list[dict[str, Any]]:
+    """Scan all stored FAISS docstore chunks matching a jurisdiction for full listings."""
+    docstore_dict = getattr(getattr(vectorstore, "docstore", None), "_dict", {})
+    matches: list[dict[str, Any]] = []
+    seen_texts: set[str] = set()
+
+    for idx, doc in enumerate(docstore_dict.values(), start=1):
+        if not isinstance(doc, Document):
+            continue
+        meta = doc.metadata or {}
+        jur = meta.get("jurisdiction") or _infer_jurisdiction(doc.page_content)
+        if jur.lower() != jurisdiction.lower():
+            continue
+
+        norm_key = re.sub(r"\s+", " ", doc.page_content).strip()
+        if norm_key in seen_texts:
+            continue
+        seen_texts.add(norm_key)
+
+        matches.append(
+            {
+                "citation_id": meta.get("chunk_id") or f"V{idx}",
+                "jurisdiction": jur,
+                "score": "ALL",
+                "content": doc.page_content,
+            }
+        )
+
+    return matches
+
+
 def _retrieve_vector_hits(
     vectorstore: FAISS | None,
     question: str,
     jurisdiction: str,
     top_k: int,
 ) -> list[dict[str, Any]]:
-    """Retrieve [V#] chunks filtered by jurisdiction while preserving raw text."""
+    """Retrieve [V#] chunks; return all jurisdiction chunks for enumeration queries."""
     if vectorstore is None:
         return []
 
-    fetch_k = top_k * 4 if jurisdiction != "All" else top_k
-    raw_hits = vector_pipeline.similarity_search(vectorstore, question, k=fetch_k)
-    filtered: list[dict[str, Any]] = []
+    effective_jur = _detect_question_jurisdiction(question, jurisdiction)
+    if effective_jur != "All" and _is_enumeration_query(question):
+        all_hits = _collect_all_jurisdiction_chunks(vectorstore, effective_jur)
+        if all_hits:
+            return all_hits
 
+    fetch_k = max(top_k * 6, 30)
+    try:
+        mmr_docs = vectorstore.max_marginal_relevance_search(
+            question,
+            k=fetch_k,
+            fetch_k=fetch_k * 2,
+            lambda_mult=0.45,
+        )
+        filtered: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for idx, doc in enumerate(mmr_docs, start=1):
+            meta = doc.metadata or {}
+            jur = meta.get("jurisdiction") or _infer_jurisdiction(doc.page_content)
+            if effective_jur != "All" and jur.lower() != effective_jur.lower():
+                continue
+            cid = meta.get("chunk_id") or f"V{idx}"
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            filtered.append(
+                {
+                    "citation_id": cid,
+                    "jurisdiction": jur,
+                    "score": "MMR",
+                    "content": doc.page_content,
+                }
+            )
+            if len(filtered) >= top_k:
+                break
+        if filtered:
+            return filtered
+    except Exception:
+        pass
+
+    raw_hits = vector_pipeline.similarity_search(
+        vectorstore,
+        question,
+        k=top_k * 4 if effective_jur != "All" else top_k,
+    )
+    fallback: list[dict[str, Any]] = []
     for idx, hit in enumerate(raw_hits, start=1):
         meta = hit.get("metadata", {})
         jur = meta.get("jurisdiction") or _infer_jurisdiction(hit.get("content", ""))
-        if jurisdiction != "All" and jur.lower() != jurisdiction.lower():
+        if effective_jur != "All" and jur.lower() != effective_jur.lower():
             continue
-        cid = meta.get("chunk_id") or f"V{idx}"
-        filtered.append(
+        fallback.append(
             {
-                "citation_id": cid,
+                "citation_id": meta.get("chunk_id") or f"V{idx}",
                 "jurisdiction": jur,
                 "score": hit.get("score"),
                 "content": hit.get("content", ""),
             }
         )
-        if len(filtered) >= top_k:
+        if len(fallback) >= top_k:
             break
-
-    return filtered
-
-
-def _infer_jurisdiction(text: str) -> str:
-    """Fallback jurisdiction detector for untagged chunks."""
-    lower = text.lower()
-    if "kerala" in lower and "tamil nadu" not in lower:
-        return "Kerala"
-    if "karnataka" in lower and "tamil nadu" not in lower:
-        return "Karnataka"
-    if "central" in lower:
-        return "Central Schemes"
-    return "Tamil Nadu"
+    return fallback
 
 
 def _retrieve_graph_hits(
@@ -136,11 +239,13 @@ def _retrieve_graph_hits(
     """Retrieve [G#] graph edges with provenance."""
     if graph is None:
         return []
+    effective_jur = _detect_question_jurisdiction(question, jurisdiction)
+    limit = 20 if (effective_jur != "All" and _is_enumeration_query(question)) else top_k
     return graph_pipeline.query_graph(
         graph=graph,
         question=question,
-        jurisdiction=jurisdiction,
-        top_k=top_k,
+        jurisdiction=effective_jur,
+        top_k=limit,
     )
 
 
@@ -185,10 +290,12 @@ def _generate_grounded_answer(
 
     llm = ChatOpenAI(model=model_name, temperature=0, api_key=api_key)
     system_prompt = (
-        "You are a factual assistant for TNAU Paddy Schemes. "
-        "Answer ONLY from the provided [V#] and [G#] evidence blocks. "
-        "Preserve exact citation IDs ([V#], [G#]); never renumber citations or flatten sub-items. "
-        "If a detail is missing from the evidence, state that clearly."
+    "You are a factual assistant for TNAU Paddy Schemes. "
+    "Answer ONLY from the provided [V#] and [G#] evidence blocks. "
+    "Treat [V#] and [G#] as a UNION—if a scheme appears in [V#] but not [G#] (or vice versa), "
+    "you MUST still include it. Never drop or merge distinct schemes. "
+    "Preserve exact citation IDs ([V#], [G#]); never renumber citations or flatten sub-items. "
+    "If a detail is missing from the evidence, state that clearly."
     )
     user_prompt = (
         f"Retrieval Mode: {mode_label}\n"
@@ -210,7 +317,7 @@ def _render_sources(
         with st.expander(f"Vector Sources ({len(vector_hits)})", expanded=False):
             for hit in vector_hits:
                 st.markdown(
-                    f"**[{hit['citation_id']}]** · {hit['jurisdiction']} · L2 distance: `{hit['score']}`"
+                    f"**[{hit['citation_id']}]** · {hit['jurisdiction']} · score: `{hit['score']}`"
                 )
                 st.code(hit["content"], language="markdown")
 
@@ -242,8 +349,8 @@ def main() -> None:
         faiss_dir = Path(st.text_input("FAISS Index Dir", value=str(faiss_dir_default)))
         graph_path = Path(st.text_input("Graph JSON Path", value=str(DEFAULT_GRAPH_PATH)))
 
-        chunk_size = st.slider("Chunk Size", min_value=400, max_value=1600, value=1000, step=100)
-        chunk_overlap = st.slider("Chunk Overlap", min_value=0, max_value=400, value=150, step=25)
+        chunk_size = st.slider("Chunk Size", min_value=400, max_value=1600, value=800, step=100)
+        chunk_overlap = st.slider("Chunk Overlap", min_value=0, max_value=400, value=100, step=25)
         top_k = st.slider("Top-K per Retriever", min_value=1, max_value=10, value=5)
 
         if st.button("Scrape & Build Both", type="primary", use_container_width=True):

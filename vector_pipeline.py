@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,20 +11,32 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 load_dotenv()
 
-DEFAULT_MD_PATH = Path("tnau_paddy_schemes.md")
-FALLBACK_MD_PATH = Path("data/scraped_schemes.md")
-DEFAULT_FAISS_DIR = Path("faiss_index_openai")
+DEFAULT_MD_PATH = Path("data/scraped_schemes.md")
+DEFAULT_FAISS_DIR = Path("data/faiss_index_openai")
 EMBEDDING_MODEL = "text-embedding-3-small"
+
+
+def _detect_jurisdiction(text: str, current: str) -> str:
+    """Detect jurisdiction boundaries across Tamil Nadu, Kerala, Karnataka, and Central Schemes."""
+    lower = re.sub(r"\s+", " ", text).strip().lower()
+    if not lower:
+        return current
+    if "kerala" in lower and "tamil nadu" not in lower:
+        return "Kerala"
+    if "karnataka" in lower and "tamil nadu" not in lower:
+        return "Karnataka"
+    if "central" in lower:
+        return "Central Schemes"
+    if "tamil nadu" in lower or "state level" in lower:
+        return "Tamil Nadu"
+    return current
 
 
 def load_data(md_path: Path = DEFAULT_MD_PATH) -> list[Document]:
     """Stage 1: Load Markdown content into a LangChain Document."""
     path = Path(md_path)
     if not path.exists():
-        if FALLBACK_MD_PATH.exists():
-            path = FALLBACK_MD_PATH
-        else:
-            raise FileNotFoundError(f"Markdown file not found: {md_path}")
+        raise FileNotFoundError(f"Markdown file not found: {path}")
 
     text = path.read_text(encoding="utf-8").strip()
     return [
@@ -39,15 +52,20 @@ def split_text(
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
 ) -> list[Document]:
-    """Stage 2: Split documents into overlapping chunks."""
+    """Stage 2: Split documents into overlapping chunks with jurisdiction metadata."""
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
         separators=["\n## ", "\n### ", "\n| ", "\n\n", "\n", ". ", " "],
     )
     chunks = splitter.split_documents(documents)
+
+    current_jurisdiction = "Tamil Nadu"
     for i, chunk in enumerate(chunks, start=1):
+        current_jurisdiction = _detect_jurisdiction(chunk.page_content, current_jurisdiction)
         chunk.metadata["chunk_id"] = f"V{i}"
+        chunk.metadata["jurisdiction"] = current_jurisdiction
+
     return chunks
 
 
@@ -89,24 +107,35 @@ def similarity_search(
     vectorstore: FAISS,
     query: str,
     k: int = 5,
+    jurisdiction: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Stage 6: Run similarity search and return chunks with L2 scores."""
-    results = vectorstore.similarity_search_with_score(query, k=k)
-    return [
-        {
-            "chunk_id": doc.metadata.get("chunk_id", ""),
-            "score": round(float(score), 4),
-            "content": doc.page_content,
-            "metadata": doc.metadata,
-        }
-        for doc, score in results
-    ]
+    """Stage 6: Run similarity search with L2 scores and optional jurisdiction filtering."""
+    fetch_k = k * 4 if jurisdiction and jurisdiction != "All" else k
+    results = vectorstore.similarity_search_with_score(query, k=fetch_k)
+
+    matches: list[dict[str, Any]] = []
+    for doc, score in results:
+        jur = doc.metadata.get("jurisdiction", "Unspecified")
+        if jurisdiction and jurisdiction != "All" and jur.lower() != jurisdiction.lower():
+            continue
+        matches.append(
+            {
+                "chunk_id": doc.metadata.get("chunk_id", ""),
+                "jurisdiction": jur,
+                "score": round(float(score), 4),
+                "content": doc.page_content,
+                "metadata": doc.metadata,
+            }
+        )
+        if len(matches) >= k:
+            break
+    return matches
 
 
 if __name__ == "__main__":
     # 1. Load
     docs = load_data()
-    # 2. Split
+    # 2. Split (with jurisdiction metadata)
     chunks = split_text(docs, chunk_size=1000, chunk_overlap=150)
     # 3. Embeddings
     embeddings = get_embeddings()
@@ -117,6 +146,6 @@ if __name__ == "__main__":
     # 5. Similarity Search
     hits = similarity_search(store, "paddy seed subsidy eligibility", k=3)
     for hit in hits:
-        print(f"[{hit['chunk_id']}] score={hit['score']}")
+        print(f"[{hit['chunk_id']}] ({hit['jurisdiction']}) score={hit['score']}")
         print(hit["content"][:200].replace("\n", " "))
         print("-" * 60)
